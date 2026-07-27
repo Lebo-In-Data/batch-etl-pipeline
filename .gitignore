@@ -8,3 +8,8 @@ airflow.db
 *.log
 .venv/
 venv/
+airflow-webserver.pid
+webserver_config.py
+standalone_admin_password.txt
+*.err
+*.out
