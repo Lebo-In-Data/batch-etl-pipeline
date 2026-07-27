@@ -8,8 +8,8 @@ Centralizing this logic means every pipeline gets the same guarantees for free:
   - a single place to plug in real alerting (Slack/PagerDuty/email) later
 
 Design note: this is intentionally framework-light (raw psycopg2 + Airflow
-hooks) so it's easy to read end-to-end in a portfolio review, rather than
-hiding behavior behind custom operators.
+hooks) so behavior is easy to read end-to-end in one place, rather than
+hiding it behind custom operators.
 """
 from __future__ import annotations
 
