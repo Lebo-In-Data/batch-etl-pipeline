@@ -3,8 +3,9 @@
 A local Airflow project with three DAGs across three data domains
 (e-commerce, IoT, finance), covering three distinct batch patterns:
 dimensional loading, windowed aggregation, and sequential reconciliation.
-Built with retries, run auditing, and watermark-based backfilling as
-first-class concerns rather than afterthoughts.
+Built with retries, run auditing, watermark-based backfilling, and
+severity-tiered data quality validation as first-class concerns rather
+than afterthoughts.
 
 Runs natively inside WSL2 (no Docker required). A Docker Compose path is
 also included under `docker/` for environments where Docker is available.
@@ -29,6 +30,7 @@ All three share one reliability layer (`include/etl_common.py`):
 - **Failure alerting**: a structured `on_failure_callback` on every task (currently logs; the integration point for Slack/PagerDuty is a single function — see `on_failure_alert`)
 - **Run auditing**: every task run is logged to `etl_control.run_audit` (rows extracted/loaded, status, timing, error message)
 - **Watermarks + logical-date processing**: DAGs process their Airflow *logical date* (`context["ds"]` / `data_interval_start`), not wall-clock "now," which is what makes backfills safe
+- **Data quality**: every DAG's load task is followed by a validation task (`include/ge_common.py`) running a severity-tiered Great Expectations suite — see [Data quality and observability](#data-quality-and-observability) below
 
 ## Project structure
 
@@ -40,13 +42,25 @@ batch-etl-pipeline/
 │   └── finance_reconciliation.py
 ├── include/
 │   ├── etl_common.py          # shared retry/audit/watermark utilities
+│   ├── ge_common.py           # shared Great Expectations runner (severity tiers, result logging)
 │   ├── seed_data.py           # generates realistic multi-day raw data
-│   └── sql/init_warehouse.sql
+│   └── sql/
+│       ├── init_warehouse.sql
+│       └── init_validation_results.sql
+├── great_expectations/
+│   └── expectations/
+│       ├── ecommerce_orders_suite.py
+│       ├── iot_sensor_hourly_suite.py
+│       └── finance_reconciliation_suite.py
 ├── tests/
 │   └── test_dag_integrity.py  # DagBag-based DAG validation
 ├── docs/
 │   ├── architecture.svg
-│   └── engineering-notes.pdf  # design rationale, known constraints, verification log
+│   ├── dq-architecture.svg     # data quality pipeline flow
+│   ├── dq-schema.svg           # validation_results / run_audit schema
+│   ├── engineering-notes.pdf  # design rationale, known constraints, verification log
+│   ├── grafana-dashboard.json # exported dashboard model, importable as-is
+│   └── screenshot-*.png
 ├── scripts/
 │   └── setup_wsl2.sh          # one-time native install
 ├── docker/                    # optional alternate path if Docker is available
@@ -135,8 +149,111 @@ See `docs/engineering-notes.pdf` for the fuller design rationale, a known
 scheduler-supervision gap identified during testing, and a verification log
 from the initial deployment.
 
-## Data quality
+## Data quality and observability
 
-Great Expectations is installed in the venv but not yet wired into these 3
-DAGs. That integration is the next project in this series (Data Quality &
-Observability Framework), which extends these DAGs directly.
+Each DAG's load task is followed by a validation task that runs a Great
+Expectations suite against the table it just wrote, for that DAG's logical
+date. Results are written to `etl_control.validation_results`, and a
+Grafana dashboard reads directly from Postgres — no separate metrics
+pipeline.
+
+![Data quality architecture](docs/dq-architecture.svg)
+
+### Severity tiers
+
+Every expectation in a suite is tagged `hard` or `soft`. This distinction
+is deliberate rather than uniform pass/fail, because a single validation
+mode doesn't fit every kind of check:
+
+| Tier | Behavior | Used for |
+|---|---|---|
+| `hard` | Raises `HardExpectationFailure`; the task fails and the DAG's existing retry/alert policy applies | Anything that would corrupt correctness if it passed silently — null/duplicate keys, negative amounts, broken cross-day continuity |
+| `soft` | Logged to `validation_results`; the task and DAG continue normally | Informational checks expected to fluctuate — row-count ranges, status-value drift, mean sanity bounds |
+
+`finance_reconciliation`'s suite is the one place every expectation is
+hard-tier: a wrong reconciliation is a correctness bug, not something to
+log and move past. Its suite also adds a check the DAG's own arithmetic
+gate cannot make on its own — that a given day's `opening_balance`
+actually equals the *previous* day's `closing_balance` — by self-joining
+each account's row against the prior business date.
+
+`iot_sensor_aggregation`'s suite checks the aggregate's internal
+consistency (e.g. `min_value <= max_value` within the same window) rather
+than duplicating the DAG's own `check_late_arriving_data` freshness guard.
+
+### Schema
+
+`etl_control.validation_results` holds one row per expectation per run,
+foreign-keyed to the existing `run_audit` table so validation history
+joins directly against the timing/row-count audit trail already in place.
+`validation_run_summary` is a view over it that pre-aggregates pass rate
+and hard/soft failure counts — the query every Grafana panel runs against.
+
+![Schema](docs/dq-schema.svg)
+
+```sql
+SELECT expectation_type, severity, success
+FROM etl_control.validation_results
+WHERE dag_id = 'finance_reconciliation'
+ORDER BY checked_at DESC;
+```
+
+![Validation query result](docs/screenshot-validation-results.png)
+
+Each DAG's Grid view shows the validation task as a normal third step
+after load, using the same color coding as any other task:
+
+![Validation task in the Airflow Grid view](docs/screenshot-dag-validation-task.png)
+
+### Grafana dashboard
+
+A Grafana instance (native install, `apt.grafana.com`) connects directly
+to the `warehouse` Postgres database as a data source. Five panels cover
+both pipeline reliability and data quality in one place:
+
+| Panel | Source | Shows |
+|---|---|---|
+| DAG Success Rate (7 days) | `run_audit` | Bar gauge, % successful runs per pipeline |
+| Task Duration Trend (7 days) | `run_audit` | Time series, `finished_at - started_at` per pipeline |
+| Validation Pass Rate (7 days) | `validation_run_summary` | Bar gauge, % expectations passed per DAG |
+| Hard vs Soft Failures (30 days) | `validation_run_summary` | Bar chart, failure counts per DAG per day |
+| Rows Processed Trend (30 days) | `run_audit` | Time series, `rows_loaded` per pipeline |
+
+![Grafana dashboard](docs/screenshot-grafana-dashboard.png)
+
+The dashboard itself is exported as `docs/grafana-dashboard.json` — all 5
+panels, their queries, thresholds, and layout, as actual config rather
+than just a screenshot. To reproduce it on a fresh Grafana instance:
+**Dashboards → New → Import**, upload the JSON, and point it at the
+`warehouse` PostgreSQL data source set up in the step below.
+
+### Setup
+
+Great Expectations is already in the venv from `make setup`. To add the
+validation schema to an existing install:
+
+```bash
+make psql-warehouse < include/sql/init_validation_results.sql
+```
+
+Grafana is a separate native install (not managed by this repo's
+Makefile):
+
+```bash
+sudo apt-get install -y apt-transport-https software-properties-common wget
+sudo mkdir -p /etc/apt/keyrings
+sudo wget -O /etc/apt/keyrings/grafana.asc https://apt.grafana.com/gpg-full.key
+sudo chmod 644 /etc/apt/keyrings/grafana.asc
+echo "deb [signed-by=/etc/apt/keyrings/grafana.asc] https://apt.grafana.com stable main" | sudo tee /etc/apt/sources.list.d/grafana.list
+sudo apt-get update && sudo apt-get install -y grafana
+sudo service grafana-server start
+```
+
+Grafana UI: `http://localhost:3000` (`admin`/`admin` on first login).
+Add a PostgreSQL data source pointing at `localhost:5432`, database
+`warehouse`, same credentials as the DAGs use.
+
+Great Expectations version in this repo is 0.18.19, which uses the
+`context.sources` / `get_validator()` API rather than the newer 1.x
+`context.data_sources` API — worth checking before assuming any GE code
+found elsewhere online will match this version's method names.

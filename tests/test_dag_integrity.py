@@ -13,6 +13,7 @@ import os
 
 import pytest
 from airflow.models import DagBag
+from airflow.utils.dag_cycle_tester import check_cycle
 
 DAG_IDS = ["ecommerce_orders_etl", "iot_sensor_aggregation", "finance_reconciliation"]
 DAGS_FOLDER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "dags")
@@ -52,7 +53,9 @@ def test_dag_has_no_cycles(dagbag, dag_id):
     dag = dagbag.get_dag(dag_id)
     # DagBag.bag_dag already raises on cycles during collection, but assert
     # explicitly so a future refactor that bypasses DagBag still gets caught.
-    dag.test_cycle()
+    # dag.test_cycle() was removed from newer Airflow versions;
+    # check_cycle() is the same underlying check it used to call.
+    check_cycle(dag)
 
 
 @pytest.mark.parametrize("dag_id", DAG_IDS)

@@ -11,6 +11,13 @@ Pattern demonstrated: classic dimensional batch load.
 Backfill story: trigger with a specific logical date (or use
 `airflow dags backfill`) and the DAG will reprocess exactly that day's
 orders without double-counting, because fact_orders upserts on order_id.
+
+Data quality: validate_ecommerce_orders runs after the load, checking
+fact_orders for that batch date against great_expectations/expectations/
+ecommerce_orders_suite.py. Hard-tier failures (null/duplicate order_id,
+missing customer FK, negative totals) fail the task like any other;
+soft-tier failures (status drift, row-count/mean anomalies) are logged to
+etl_control.validation_results but don't block the DAG.
 """
 from __future__ import annotations
 
@@ -23,7 +30,10 @@ from airflow.operators.python import PythonOperator
 import os
 import sys
 sys.path.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "include"))
+sys.path.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "great_expectations", "expectations"))
 from etl_common import DEFAULT_ARGS, get_warehouse_hook, start_run, finish_run, on_failure_alert
+from ge_common import validate_and_record, HardExpectationFailure
+from ecommerce_orders_suite import SUITE_NAME, VALIDATION_SQL, EXPECTATIONS
 
 logger = logging.getLogger(__name__)
 
@@ -106,6 +116,27 @@ def extract_transform_load_orders(**context):
         raise
 
 
+def validate_ecommerce_orders(**context):
+    """
+    Runs the ecommerce_orders_suite against fact_orders for this batch date.
+    Opens/closes its own run_audit row (task_id="validate_ecommerce_orders"),
+    same convention as the load/transform tasks above. Raises
+    HardExpectationFailure -- and only that -- on hard-tier expectation
+    failures, so the existing retry policy and on_failure_alert apply
+    exactly as they do for any other task in this DAG.
+    """
+    batch_date = context["ds"]
+    validate_and_record(
+        sql=VALIDATION_SQL,
+        sql_params=(batch_date,),
+        suite_name=SUITE_NAME,
+        specs=EXPECTATIONS,
+        pipeline_name=PIPELINE_NAME,
+        task_id="validate_ecommerce_orders",
+        context=context,
+    )
+
+
 with DAG(
     dag_id="ecommerce_orders_etl",
     description="E-commerce orders -> dimensional warehouse (dim_customer, fact_orders)",
@@ -114,7 +145,7 @@ with DAG(
     start_date=datetime(2026, 1, 1),
     catchup=False,
     max_active_runs=1,
-    tags=["ecommerce", "batch-etl", "dimensional"],
+    tags=["ecommerce", "batch-etl", "dimensional", "data-quality"],
 ) as dag:
 
     dim_customer_task = PythonOperator(
@@ -127,4 +158,9 @@ with DAG(
         python_callable=extract_transform_load_orders,
     )
 
-    dim_customer_task >> fact_orders_task
+    validate_orders_task = PythonOperator(
+        task_id="validate_ecommerce_orders",
+        python_callable=validate_ecommerce_orders,
+    )
+
+    dim_customer_task >> fact_orders_task >> validate_orders_task

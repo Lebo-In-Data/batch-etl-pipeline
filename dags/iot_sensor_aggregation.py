@@ -8,6 +8,13 @@ other two DAGs to show the project isn't just one schedule copy-pasted three
 times. Each run aggregates exactly its own [window_start, window_start + 1h)
 slice, computed from the DAG's data interval, so backfilling any hour is
 safe and produces the same result regardless of when it's actually run.
+
+Data quality: validate_iot_aggregates runs after the aggregation, checking
+agg_sensor_hourly for that window against great_expectations/expectations/
+iot_sensor_hourly_suite.py. Hard-tier failures (nulls in grouping keys,
+min_value > max_value, an unrecognized metric) fail the task; soft-tier
+failures (row-count/reading-count sanity) are logged but don't block the
+DAG. check_late_arriving_data already covers freshness separately.
 """
 from __future__ import annotations
 
@@ -20,7 +27,10 @@ from airflow.operators.python import PythonOperator
 import os
 import sys
 sys.path.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "include"))
+sys.path.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "great_expectations", "expectations"))
 from etl_common import DEFAULT_ARGS, get_warehouse_hook, start_run, finish_run, on_failure_alert
+from ge_common import validate_and_record, HardExpectationFailure
+from iot_sensor_hourly_suite import SUITE_NAME, VALIDATION_SQL, EXPECTATIONS
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +107,26 @@ def check_late_arriving_data(**context):
         logger.warning("Sensor data is lagging by %s (max_ts=%s, window_end=%s)", lag, max_ts, window_end)
 
 
+def validate_iot_aggregates(**context):
+    """
+    Runs iot_sensor_hourly_suite against agg_sensor_hourly for this window.
+    batch_date is passed explicitly as data_interval_start.date() (not
+    context["ds"]) to match how aggregate_hourly_window itself keys its
+    run_audit row -- this DAG's batch unit is an hour, not a day.
+    """
+    window_start = context["data_interval_start"]
+    validate_and_record(
+        sql=VALIDATION_SQL,
+        sql_params=(window_start,),
+        suite_name=SUITE_NAME,
+        specs=EXPECTATIONS,
+        pipeline_name=PIPELINE_NAME,
+        task_id="validate_iot_aggregates",
+        context=context,
+        batch_date=window_start.date(),
+    )
+
+
 with DAG(
     dag_id="iot_sensor_aggregation",
     description="IoT sensor telemetry -> hourly windowed aggregates",
@@ -105,7 +135,7 @@ with DAG(
     start_date=datetime(2026, 1, 1),
     catchup=False,
     max_active_runs=2,  # hourly cadence can tolerate some overlap during backfill
-    tags=["iot", "batch-etl", "windowed-aggregation"],
+    tags=["iot", "batch-etl", "windowed-aggregation", "data-quality"],
 ) as dag:
 
     freshness_check = PythonOperator(
@@ -118,4 +148,9 @@ with DAG(
         python_callable=aggregate_hourly_window,
     )
 
-    freshness_check >> aggregate_task
+    validate_task = PythonOperator(
+        task_id="validate_iot_aggregates",
+        python_callable=validate_iot_aggregates,
+    )
+
+    freshness_check >> aggregate_task >> validate_task

@@ -13,6 +13,15 @@ Backfill story: reprocessing a business_date recomputes opening_balance from
 the *previous* day's closing_balance in the warehouse (not from raw deltas),
 so backfills must run in date order -- documented in the README as a known
 constraint of daily reconciliation pipelines generally, not a bug.
+
+Data quality: validate_finance_reconciliation runs after reconcile_day,
+checking daily_account_reconciliation for that business_date against
+great_expectations/expectations/finance_reconciliation_suite.py. This adds
+one check reconcile_day() itself cannot make: whether today's
+opening_balance actually equals yesterday's closing_balance -- a
+cross-day continuity break that a single day's arithmetic check can't see.
+All checks in this suite are hard-tier; a wrong reconciliation is a
+correctness bug, not something to log and move past.
 """
 from __future__ import annotations
 
@@ -27,7 +36,10 @@ from airflow.exceptions import AirflowException
 import os
 import sys
 sys.path.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "include"))
+sys.path.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "great_expectations", "expectations"))
 from etl_common import DEFAULT_ARGS, get_warehouse_hook, start_run, finish_run, on_failure_alert
+from ge_common import validate_and_record, HardExpectationFailure
+from finance_reconciliation_suite import SUITE_NAME, VALIDATION_SQL, EXPECTATIONS
 
 logger = logging.getLogger(__name__)
 
@@ -119,6 +131,26 @@ def reconcile_day(**context):
         raise
 
 
+def validate_finance_reconciliation(**context):
+    """
+    Runs finance_reconciliation_suite against daily_account_reconciliation
+    for this business_date. The suite's cross-day continuity check (today's
+    opening_balance vs. yesterday's closing_balance) is the one thing
+    reconcile_day() structurally cannot catch on its own -- it only ever
+    looks at a single day at a time.
+    """
+    business_date = context["ds"]
+    validate_and_record(
+        sql=VALIDATION_SQL,
+        sql_params=(business_date,),
+        suite_name=SUITE_NAME,
+        specs=EXPECTATIONS,
+        pipeline_name=PIPELINE_NAME,
+        task_id="validate_finance_reconciliation",
+        context=context,
+    )
+
+
 with DAG(
     dag_id="finance_reconciliation",
     description="Financial transactions -> daily account reconciliation",
@@ -127,10 +159,17 @@ with DAG(
     start_date=datetime(2026, 1, 1),
     catchup=False,
     max_active_runs=1,  # must run in date order -- see module docstring
-    tags=["finance", "batch-etl", "reconciliation"],
+    tags=["finance", "batch-etl", "reconciliation", "data-quality"],
 ) as dag:
 
     reconcile_task = PythonOperator(
         task_id="reconcile_day",
         python_callable=reconcile_day,
     )
+
+    validate_task = PythonOperator(
+        task_id="validate_finance_reconciliation",
+        python_callable=validate_finance_reconciliation,
+    )
+
+    reconcile_task >> validate_task
